@@ -1,7 +1,8 @@
 from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
@@ -117,22 +118,25 @@ def get_dashboard(handle: str = Query("Gavy0037"), tz: int = Query(0, ge=-840, l
     current_rating = cf_user.get("rating", 0)
     max_rating = cf_user.get("maxRating", 0)
 
-    db_profile = db.query(models.UserProfile).filter(models.UserProfile.cf_handle == handle).first()
-    if not db_profile:
-        db_profile = models.UserProfile(cf_handle=handle)
-        db.add(db_profile)
-    db_profile.current_rating = current_rating
-    db_profile.max_rating = max_rating
-    db_profile.last_fetched = utcnow()
-
     # Daily numbers. Cached history is UTC-based; "today" on the dashboard follows the browser tz.
     today_local = day_str(int(time.time()), tz)
     bucket = daily_buckets(submissions, {today_local}, tz)[today_local]
     avg_difficulty = avg(bucket["ratings"])
 
-    if tz == 0:  # only persist when it matches the UTC key used by History
-        save_stats(db, handle, today_local, bucket)
-    commit_safely(db)
+    try:  # the cache DB is optional: the dashboard still works if it is unreachable
+        db_profile = db.query(models.UserProfile).filter(models.UserProfile.cf_handle == handle).first()
+        if not db_profile:
+            db_profile = models.UserProfile(cf_handle=handle)
+            db.add(db_profile)
+        db_profile.current_rating = current_rating
+        db_profile.max_rating = max_rating
+        db_profile.last_fetched = utcnow()
+        if tz == 0:  # only persist when it matches the UTC key used by History
+            save_stats(db, handle, today_local, bucket)
+        commit_safely(db)
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.warning("DB unavailable, skipping cache write: %s", type(e).__name__)
 
     week_cut = time.time() - 7 * 86400
     week_ac = {problem_key(s) for s in submissions if s.get("verdict") == "OK" and s.get("creationTimeSeconds", 0) >= week_cut}
@@ -207,6 +211,12 @@ def backfill_history(handle: str, db: Session = Depends(get_db)):
         "summary": [{"date": d, "ac": len(buckets[d]["ac"]), "wa": buckets[d]["wa"],
                      "avg_difficulty": avg(buckets[d]["ratings"])} for d in writable],
     }
+
+
+@app.exception_handler(SQLAlchemyError)
+def db_unavailable(request, exc):
+    logger.error("database error: %s", type(exc).__name__)
+    return JSONResponse(status_code=503, content={"detail": "Database unavailable. History and logs need DATABASE_URL to point at a working database."})
 
 
 @app.get("/api/history")
@@ -296,8 +306,12 @@ def get_insights(handle: str, tz: int = Query(0, ge=-840, le=840), db: Session =
 
     canon = user.get("handle", handle)
     cats = defaultdict(int)
-    for log in db.query(models.ProblemLog).filter(models.ProblemLog.handle.in_({handle, canon})).all():
-        cats[log.mistake_category or "NONE"] += 1
+    try:
+        for log in db.query(models.ProblemLog).filter(models.ProblemLog.handle.in_({handle, canon})).all():
+            cats[log.mistake_category or "NONE"] += 1
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.warning("DB unavailable, mistake breakdown skipped: %s", type(e).__name__)
     data["mistake_categories"] = sorted(({"category": k, "count": v} for k, v in cats.items()),
                                         key=lambda x: -x["count"])
     return data
@@ -332,12 +346,20 @@ def sync_contests(db: Session):
 @app.get("/api/contests/tracker")
 def get_contest_tracker(handle: str = Query("Gavy0037"), limit: int = Query(8, ge=1, le=30),
                         db: Session = Depends(get_db)):
-    has_rows = db.query(models.CodeforcesContest.id).first() is not None
-    if not has_rows or time.time() - _last_contest_sync > CONTEST_SYNC_COOLDOWN:
-        sync_contests(db)
-
-    latest = db.query(models.CodeforcesContest).order_by(
-        models.CodeforcesContest.start_time_seconds.desc()).limit(limit).all()
+    try:
+        has_rows = db.query(models.CodeforcesContest.id).first() is not None
+        if not has_rows or time.time() - _last_contest_sync > CONTEST_SYNC_COOLDOWN:
+            sync_contests(db)
+        latest = db.query(models.CodeforcesContest).order_by(
+            models.CodeforcesContest.start_time_seconds.desc()).limit(limit).all()
+    except SQLAlchemyError as e:  # DB down: use Codeforces' (cached) contest list directly
+        db.rollback()
+        logger.warning("DB unavailable, tracker using live contest list: %s", type(e).__name__)
+        now = time.time()
+        live = [c for c in cf_call(cf_client.get_contest_list, False)
+                if c.get("phase") == "FINISHED" and c.get("type") in ("CF", "ICPC") and c.get("startTimeSeconds", 0) < now][:limit]
+        latest = [models.CodeforcesContest(id=c["id"], name=c["name"], start_time_seconds=c.get("startTimeSeconds", 0),
+                                           phase=c.get("phase")) for c in live]
     submissions = cf_call(cf_client.get_all_submissions, handle, 10000)
     try:
         problemset = cf_client.get_problemset()
