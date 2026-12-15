@@ -4,6 +4,18 @@ const API_BASE_URL = ""; // Relative URL since we mount the frontend on FastAPI
 const TZ = -new Date().getTimezoneOffset(); // minutes east of UTC; "today" follows the browser
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const enc = encodeURIComponent;
+function toast(msg, kind = "ok") {
+    const t = document.createElement("div");
+    t.className = `toast ${kind}`;
+    t.textContent = msg;
+    document.getElementById("toasts").appendChild(t);
+    setTimeout(() => t.remove(), 3500);
+}
+const skeleton = (n = 4) => Array.from({length: n}, () => '<div class="skeleton"></div>').join("");
+const timeAgo = (ts) => {
+    const m = Math.floor((Date.now() / 1000 - ts) / 60);
+    return m < 1 ? "just now" : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.floor(m / 60)}h ago` : `${Math.floor(m / 1440)}d ago`;
+};
 const localDay = (ts) => new Date((ts + TZ * 60) * 1000).toISOString().slice(0, 10);
 const cfLink = (p) => `https://codeforces.com/problemset/problem/${p.contestId}/${p.index}`;
 
@@ -97,9 +109,9 @@ function handleLogin(e) {
         })
         .catch(err => {
             console.error("Login error:", err);
-            alert(err.message && err.message.includes("not found")
+            toast(err.message && err.message.includes("not found")
                 ? "That Codeforces handle was not found."
-                : "Could not reach Codeforces right now (" + err.message + "). Please try again in a moment.");
+                : "Could not reach Codeforces right now (" + err.message + "). Try again in a moment.", "err");
         })
         .finally(() => {
             submitBtn.disabled = false;
@@ -118,6 +130,8 @@ function logout() {
     
     // Clear display values
     document.getElementById("cf-handle-display").innerText = "-";
+    document.getElementById("avatar-img").hidden = true;
+    document.getElementById("header-sub").innerText = "";
     document.getElementById("stat-rating").innerText = "-";
     document.getElementById("stat-solved-today").innerText = "0";
     document.getElementById("stat-avg-diff").innerText = "0";
@@ -180,6 +194,7 @@ function syncData() {
 
     const refreshBtn = document.getElementById("refresh-btn");
     refreshBtn.disabled = true;
+    refreshBtn.classList.add("loading");
     refreshBtn.innerText = "Syncing...";
 
     fetch(`${API_BASE_URL}/api/dashboard?handle=${enc(document_handle)}&tz=${TZ}`)
@@ -189,14 +204,15 @@ function syncData() {
         })
         .then(data => {
             renderDashboard(data);
-            alert("Data synced successfully!");
+            toast("Synced with Codeforces");
         })
         .catch(err => {
             console.error("Sync error:", err);
-            alert("Failed to sync from Codeforces API. Please try again later.");
+            toast("Sync failed. Codeforces may be busy, try again shortly.", "err");
         })
         .finally(() => {
             refreshBtn.disabled = false;
+            refreshBtn.classList.remove("loading");
             refreshBtn.innerText = "🔄 Sync API Data";
         });
 }
@@ -205,6 +221,12 @@ function syncData() {
 function renderDashboard(data) {
     document.getElementById("cf-handle-display").innerText = data.cf_handle;
     
+    const av = document.getElementById("avatar-img");
+    if (data.avatar) { av.src = data.avatar; av.hidden = false; } else { av.hidden = true; }
+    document.getElementById("header-sub").innerText = [data.organization, data.country,
+        data.contribution ? `contribution ${data.contribution > 0 ? "+" : ""}${data.contribution}` : "",
+        data.friend_of ? `${data.friend_of} friends` : ""].filter(Boolean).join(" · ");
+
     const rankDisplay = document.getElementById("rank-badge-display");
     rankDisplay.innerText = data.rank;
     rankDisplay.className = `rank-badge ${data.rank.toLowerCase().replace(/ /g, "-")}`;
@@ -233,24 +255,30 @@ function renderDashboard(data) {
         <span class="badge wa-badge">WA: ${waCount}</span>
     `;
 
-    if (todaySubs.length === 0) {
-        subList.innerHTML = '<li class="empty-list-msg">No submissions detected today yet. Keep working!</li>';
+    document.getElementById("subs-title").innerText = todaySubs.length ? "Submissions Today" : "Latest Activity";
+    const shown = todaySubs.length ? todaySubs : data.recent_submissions.slice(0, 10);
+    if (shown.length === 0) {
+        subList.innerHTML = '<li class="empty-list-msg">No submissions yet. Go solve something!</li>';
         return;
     }
+    if (!todaySubs.length) {
+        subList.innerHTML = '<li class="activity-note">Nothing submitted today yet. Here are your most recent submissions.</li>';
+    }
 
-    todaySubs.forEach(sub => {
+    shown.forEach(sub => {
         const li = document.createElement("li");
         li.className = "submission-item";
 
         const prob = sub.problem;
         const verdict = sub.verdict === "OK" ? "ok" : "wa";
-        const verdictText = sub.verdict === "OK" ? "AC" : (sub.verdict || "UNKNOWN");
+        const VSHORT = {WRONG_ANSWER: "WA", TIME_LIMIT_EXCEEDED: "TLE", RUNTIME_ERROR: "RE", COMPILATION_ERROR: "CE", MEMORY_LIMIT_EXCEEDED: "MLE", TESTING: "Testing"};
+        const verdictText = sub.verdict === "OK" ? "AC" : (VSHORT[sub.verdict] || sub.verdict || "?");
         const probRating = prob.rating ? `[${prob.rating}]` : "";
 
         li.innerHTML = `
             <div class="sub-left">
                 <span class="sub-title"><a href="${cfLink(prob)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">${esc(prob.name)}</a> ${probRating}</span>
-                <span class="sub-meta">Problem: ${esc(prob.contestId)}${esc(prob.index)}</span>
+                <span class="sub-meta">Problem: ${esc(prob.contestId)}${esc(prob.index)} <span class="when">· ${timeAgo(sub.creationTimeSeconds)}</span></span>
             </div>
             <span class="sub-verdict ${verdict}">${esc(verdictText)}</span>
         `;
@@ -295,7 +323,7 @@ function initForms() {
             return res.json();
         })
         .then(data => {
-            alert("Reflection log saved successfully!");
+            toast("Reflection saved");
             e.target.reset();
             
             // Redirect to dashboard or load history
@@ -307,7 +335,7 @@ function initForms() {
         })
         .catch(err => {
             console.error("Error saving log:", err);
-            alert("Failed to save reflection log.");
+            toast("Could not save the log (is the database up?)", "err");
         });
     };
 
@@ -464,7 +492,7 @@ function loadUpsolveTracker() {
         return;
     }
     
-    container.innerHTML = '<p class="empty-list-msg">Loading contest tracking...</p>';
+    container.innerHTML = skeleton(5);
 
     fetch(`${API_BASE_URL}/api/contests/tracker?handle=${enc(document_handle)}`)
         .then(res => {
@@ -521,7 +549,7 @@ function loadInsights() {
         renderInsights(_cache.insights);
         return;
     }
-    body.innerHTML = '<p class="empty-list-msg">Crunching your full submission history...</p>';
+    body.innerHTML = '<p class="empty-list-msg">Crunching your full submission history...</p>' + skeleton(6);
     fetch(`${API_BASE_URL}/api/insights?handle=${enc(document_handle)}&tz=${TZ}`)
         .then(async res => {
             if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || "failed");

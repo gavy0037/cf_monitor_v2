@@ -68,7 +68,11 @@
             <!-- Header -->
             <header class="main-header">
                 <div class="header-user">
-                    <h1 id="header-title">Welcome back, <span id="cf-handle-display">-</span></h1>
+                    <img class="avatar" id="avatar-img" alt="" hidden>
+                    <div class="header-meta">
+                        <h1 id="header-title">Welcome back, <span id="cf-handle-display">-</span></h1>
+                        <span class="header-sub" id="header-sub"></span>
+                    </div>
                     <span class="rank-badge" id="rank-badge-display">newbie</span>
                 </div>
                 <div class="header-actions">
@@ -121,7 +125,7 @@
                     <!-- Recent Submissions Today -->
                     <div class="dashboard-card submissions-card">
                         <div class="card-header">
-                            <h2>Submissions Today</h2>
+                            <h2 id="subs-title">Submissions Today</h2>
                             <div class="submissions-stats-badges" id="sub-stats-badges">
                                 <span class="badge ac-badge">AC: 0</span>
                                 <span class="badge wa-badge">WA: 0</span>
@@ -283,7 +287,7 @@
             <section id="upsolve-section" class="content-section">
                 <div class="section-desc-card">
                     <h2>Global Contest Tracker</h2>
-                    <p>Track the 5 most recent official Codeforces contests globally. We cross-reference these with your submissions to determine if you participated officially (Real), did it Virtually, Upsolved it in Practice, or left it Unattempted.</p>
+                    <p>Track the most recent official Codeforces contests globally. We cross-reference these with your submissions to determine if you participated officially (Real), did it Virtually, Upsolved it in Practice, or left it Unattempted.</p>
                 </div>
                 <div class="max-width-card">
                     <div class="card-header">
@@ -298,5 +302,6 @@
             </section>
         </main>
     </div>
+    <div id="toasts" aria-live="polite"></div>
 </body>
 </html>
