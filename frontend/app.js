@@ -195,7 +195,7 @@ function syncData() {
     const refreshBtn = document.getElementById("refresh-btn");
     refreshBtn.disabled = true;
     refreshBtn.classList.add("loading");
-    refreshBtn.innerText = "Syncing...";
+    document.getElementById("refresh-label").innerText = "Syncing...";
 
     fetch(`${API_BASE_URL}/api/dashboard?handle=${enc(document_handle)}&tz=${TZ}`)
         .then(res => {
@@ -213,7 +213,7 @@ function syncData() {
         .finally(() => {
             refreshBtn.disabled = false;
             refreshBtn.classList.remove("loading");
-            refreshBtn.innerText = "🔄 Sync API Data";
+            document.getElementById("refresh-label").innerText = "Sync from Codeforces";
         });
 }
 
