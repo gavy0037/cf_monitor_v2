@@ -9,7 +9,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="style.css">
 
-    <script src="app.js"></script>
+    <script src="app.js" defer></script>
 </head>
 <body>
     <!-- Login Screen -->
@@ -43,6 +43,9 @@
             <nav class="sidebar-menu">
                 <button class="menu-btn active" data-target="dashboard-section">
                     <span class="icon">🏠</span> Dashboard
+                </button>
+                <button class="menu-btn" data-target="insights-section">
+                    <span class="icon">📈</span> Insights
                 </button>
                 <button class="menu-btn" data-target="history-section">
                     <span class="icon">📅</span> History Tracker
@@ -95,6 +98,21 @@
                         <div class="stat-info">
                             <h3>Avg Difficulty Today</h3>
                             <p class="stat-val" id="stat-avg-diff">0</p>
+                        </div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-icon blue">🏔️</div>
+                        <div class="stat-info">
+                            <h3>Peak Rating</h3>
+                            <p class="stat-val" id="stat-max-rating">-</p>
+                            <span class="stat-sub" id="stat-max-rank"></span>
+                        </div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-icon green">🗓️</div>
+                        <div class="stat-info">
+                            <h3>Solved (7 days)</h3>
+                            <p class="stat-val" id="stat-week">0</p>
                         </div>
                     </div>
                 </div>
@@ -167,6 +185,15 @@
                         </div>
                     </div>
                 </div>
+            </section>
+
+            <!-- Insights Section -->
+            <section id="insights-section" class="content-section">
+                <div class="section-desc-card">
+                    <h2>Insights</h2>
+                    <p>Computed from your full Codeforces history: rating trajectory, strengths and weak spots by tag, consistency, unfinished problems, and what to solve next.</p>
+                </div>
+                <div id="insights-body"><p class="empty-list-msg">Open this tab to load insights.</p></div>
             </section>
 
             <!-- History Section -->

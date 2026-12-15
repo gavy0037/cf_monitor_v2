@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from typing import Optional, List
 from datetime import datetime
 
@@ -8,8 +8,7 @@ class UserProfileResponse(BaseModel):
     max_rating: int
     last_fetched: datetime
 
-    class Config:
-        orm_mode = True
+    model_config = ConfigDict(from_attributes=True)
 
 class DailyStatsResponse(BaseModel):
     handle: str
@@ -17,8 +16,7 @@ class DailyStatsResponse(BaseModel):
     accepted_count: int
     average_difficulty: float
 
-    class Config:
-        orm_mode = True
+    model_config = ConfigDict(from_attributes=True)
 
 class ProblemLogCreate(BaseModel):
     handle: str
@@ -42,8 +40,7 @@ class ProblemLogResponse(BaseModel):
     solved_date: str
     created_at: datetime
 
-    class Config:
-        orm_mode = True
+    model_config = ConfigDict(from_attributes=True)
 
 class DashboardResponse(BaseModel):
     cf_handle: str
@@ -52,3 +49,4 @@ class DashboardResponse(BaseModel):
     accepted_today: int
     average_difficulty_today: float
     recent_submissions: List[dict]
+    wa_today: int = 0

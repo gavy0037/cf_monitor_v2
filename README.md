@@ -21,6 +21,9 @@
 - **Global Contest Tracker**: A highly optimized background sync worker constantly cross-references the official Codeforces contest list with your submission history to detect your exact participation type (Real, Virtual, Practice, or Unattempted) and color-codes your UI accordingly.
 - **Persistent Multi-User Login**: Supports logging in with any Codeforces handle, caching the session locally, and separating historical data by user.
 
+- **Insights tab**: rating trajectory, activity heatmap & streaks, weekly volume, solve-rate by tag with weak-tag detection, verdict/language mix, unfinished (never-solved) problems, and personalised "solve next" recommendations from `problemset.problems`.
+- **Smarter Codeforces client**: throttled, cached (per-method TTL), retrying, with distinct "handle not found" vs "API unavailable" errors.
+
 ## 🛠️ Tech Stack
 
 - **Backend**: FastAPI (Python) for high-performance RESTful API endpoints and seamless asynchronous integration with the Codeforces API.

@@ -1,10 +1,18 @@
 let document_handle = "";
 const API_BASE_URL = ""; // Relative URL since we mount the frontend on FastAPI
 
+const TZ = -new Date().getTimezoneOffset(); // minutes east of UTC; "today" follows the browser
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const enc = encodeURIComponent;
+const localDay = (ts) => new Date((ts + TZ * 60) * 1000).toISOString().slice(0, 10);
+const cfLink = (p) => `https://codeforces.com/problemset/problem/${p.contestId}/${p.index}`;
+
 // In-memory cache to avoid redundant fetches on tab switches
 const _cache = {
     history: null,
     contestTracker: null,
+    insights: null,
+    lastInsightsFetch: 0,
     lastHistoryFetch: 0,
     lastTrackerFetch: 0,
     CACHE_TTL: 60000 // 60 seconds
@@ -61,14 +69,17 @@ function handleLogin(e) {
     submitBtn.innerText = "Verifying Handle...";
 
     // Step 1: Verify handle via dashboard endpoint
-    const dashPromise = fetch(`${API_BASE_URL}/api/dashboard?handle=${handleInput}`)
-        .then(res => {
-            if (!res.ok) throw new Error("Handle not found or API error");
+    const dashPromise = fetch(`${API_BASE_URL}/api/dashboard?handle=${enc(handleInput)}&tz=${TZ}`)
+        .then(async res => {
+            if (!res.ok) {
+                const e = await res.json().catch(() => ({}));
+                throw new Error(e.detail || "API error");
+            }
             return res.json();
         });
 
     // Step 2: Fire backfill in parallel (don't block on it)
-    const backfillPromise = fetch(`${API_BASE_URL}/api/backfill/${handleInput}`)
+    const backfillPromise = fetch(`${API_BASE_URL}/api/backfill/${enc(handleInput)}`)
         .then(res => res.json())
         .catch(() => null); // Non-critical, swallow errors
 
@@ -76,16 +87,19 @@ function handleLogin(e) {
 
     Promise.all([dashPromise, backfillPromise])
         .then(([dashData]) => {
-            localStorage.setItem("cf_handle", handleInput);
-            document_handle = handleInput;
+            document_handle = dashData.cf_handle; // canonical casing from Codeforces
+            localStorage.setItem("cf_handle", document_handle);
             _cache.history = null;
             _cache.contestTracker = null;
+            _cache.insights = null;
             showAppScreen();
             renderDashboard(dashData);
         })
         .catch(err => {
             console.error("Login error:", err);
-            alert("Failed to verify handle. Please make sure the Codeforces handle is correct and exists.");
+            alert(err.message && err.message.includes("not found")
+                ? "That Codeforces handle was not found."
+                : "Could not reach Codeforces right now (" + err.message + "). Please try again in a moment.");
         })
         .finally(() => {
             submitBtn.disabled = false;
@@ -99,6 +113,7 @@ function logout() {
     document_handle = "";
     _cache.history = null;
     _cache.contestTracker = null;
+    _cache.insights = null;
     showLoginScreen();
     
     // Clear display values
@@ -133,6 +148,8 @@ function initNavigation() {
             // Load data specific to the section
             if (targetId === "history-section" && document_handle) {
                 loadHistory();
+            } else if (targetId === "insights-section" && document_handle) {
+                loadInsights();
             } else if (targetId === "upsolve-section" && document_handle) {
                 loadUpsolveTracker();
             }
@@ -144,7 +161,7 @@ function initNavigation() {
 function initDashboard() {
     if (!document_handle) return;
     
-    fetch(`${API_BASE_URL}/api/dashboard?handle=${document_handle}`)
+    fetch(`${API_BASE_URL}/api/dashboard?handle=${enc(document_handle)}&tz=${TZ}`)
         .then(res => {
             if (!res.ok) throw new Error("Failed to load dashboard data");
             return res.json();
@@ -165,7 +182,7 @@ function syncData() {
     refreshBtn.disabled = true;
     refreshBtn.innerText = "Syncing...";
 
-    fetch(`${API_BASE_URL}/api/dashboard?handle=${document_handle}`)
+    fetch(`${API_BASE_URL}/api/dashboard?handle=${enc(document_handle)}&tz=${TZ}`)
         .then(res => {
             if (!res.ok) throw new Error("Sync failed");
             return res.json();
@@ -195,16 +212,16 @@ function renderDashboard(data) {
     document.getElementById("stat-rating").innerText = data.rating || "Unrated";
     document.getElementById("stat-solved-today").innerText = data.accepted_today;
     document.getElementById("stat-avg-diff").innerText = data.average_difficulty_today || "0";
+    document.getElementById("stat-max-rating").innerText = data.max_rating || "-";
+    document.getElementById("stat-max-rank").innerText = data.max_rank || "";
+    document.getElementById("stat-week").innerText = data.solved_last_7d ?? 0;
 
     // Render Submissions Today
     const subList = document.getElementById("submissions-list-display");
     subList.innerHTML = "";
 
-    const todayStr = new Date().toISOString().split('T')[0];
-    const todaySubs = data.recent_submissions.filter(sub => {
-        const subDate = new Date(sub.creationTimeSeconds * 1000).toISOString().split('T')[0];
-        return subDate === todayStr;
-    });
+    const todayStr = data.today || localDay(Date.now() / 1000);
+    const todaySubs = data.recent_submissions.filter(sub => localDay(sub.creationTimeSeconds) === todayStr);
 
     // AC / WA counts come directly from the backend dashboard response
     const acCount = data.accepted_today || 0;
@@ -232,10 +249,10 @@ function renderDashboard(data) {
 
         li.innerHTML = `
             <div class="sub-left">
-                <span class="sub-title">${prob.name} ${probRating}</span>
-                <span class="sub-meta">Problem: ${prob.contestId}${prob.index}</span>
+                <span class="sub-title"><a href="${cfLink(prob)}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">${esc(prob.name)}</a> ${probRating}</span>
+                <span class="sub-meta">Problem: ${esc(prob.contestId)}${esc(prob.index)}</span>
             </div>
-            <span class="sub-verdict ${verdict}">${verdictText}</span>
+            <span class="sub-verdict ${verdict}">${esc(verdictText)}</span>
         `;
         subList.appendChild(li);
     });
@@ -255,7 +272,7 @@ function initForms() {
         const status = document.getElementById(`${prefix}-status`).value;
         const mistakeCategory = document.getElementById(`${prefix}-mistake`).value;
         const customNotes = document.getElementById(`${prefix}-notes`).value;
-        const solvedDate = new Date().toISOString().split('T')[0];
+        const solvedDate = localDay(Date.now() / 1000);
 
         const payload = {
             handle: document_handle,
@@ -311,7 +328,7 @@ function loadHistory() {
     
     timeline.innerHTML = '<p class="empty-list-msg">Loading history...</p>';
 
-    fetch(`${API_BASE_URL}/api/history?handle=${document_handle}`)
+    fetch(`${API_BASE_URL}/api/history?handle=${enc(document_handle)}`)
         .then(res => {
             if (!res.ok) throw new Error("Failed to load history");
             return res.json();
@@ -340,7 +357,7 @@ function renderHistoryTimeline(data) {
         div.className = `timeline-item ${index === 0 ? "active" : ""}`;
         div.dataset.date = day.date;
         div.innerHTML = `
-            <span class="timeline-date">${day.date}</span>
+            <span class="timeline-date">${esc(day.date)}</span>
             <span class="timeline-stats">${day.accepted_count} AC / ${day.wa_count || 0} WA | Avg: ${day.average_difficulty || 0}</span>
         `;
 
@@ -365,7 +382,7 @@ function loadDayDetails(date) {
     detailDate.innerText = date;
     detailPanel.innerHTML = '<p class="empty-list-msg">Loading day details...</p>';
 
-    fetch(`${API_BASE_URL}/api/history/${date}?handle=${document_handle}`)
+    fetch(`${API_BASE_URL}/api/history/${date}?handle=${enc(document_handle)}`)
         .then(res => {
             if (!res.ok) throw new Error("Failed to load day details");
             return res.json();
@@ -379,9 +396,18 @@ function loadDayDetails(date) {
             statsRow.className = "detail-stat-row";
             statsRow.innerHTML = `
                 <div class="detail-badge"><strong>Solved Count:</strong> ${stats.accepted_count}</div>
+                <div class="detail-badge"><strong>Wrong Attempts:</strong> ${stats.wa_count || 0}</div>
                 <div class="detail-badge"><strong>Average Difficulty:</strong> ${stats.average_difficulty || "N/A"}</div>
             `;
             detailPanel.appendChild(statsRow);
+
+            if ((data.solved_problems || []).length) {
+                const sp = document.createElement("ul");
+                sp.className = "prob-list";
+                sp.innerHTML = data.solved_problems.map(p =>
+                    `<li><span>${esc(p.id)} - ${esc(p.name)}<span class="tags">${esc((p.tags || []).join(", "))}</span></span><span class="pill">${p.rating || "unrated"}</span></li>`).join("");
+                detailPanel.appendChild(sp);
+            }
 
             // Logged Problems
             const probTitle = document.createElement("h3");
@@ -403,18 +429,18 @@ function loadDayDetails(date) {
                 
                 const mistakeName = log.mistake_category ? log.mistake_category.replace(/_/g, " ").toLowerCase() : "none";
                 const mistakeClass = log.mistake_category ? log.mistake_category.toLowerCase() : "none";
-                const statusBadge = log.status === "AC" ? '<span class="sub-verdict ok">AC</span>' : `<span class="sub-verdict wa">${log.status}</span>`;
+                const statusBadge = log.status === "AC" ? '<span class="sub-verdict ok">AC</span>' : `<span class="sub-verdict wa">${esc(log.status)}</span>`;
                 const ratingBadge = log.rating ? `<span class="badge">[${log.rating}]</span>` : "";
 
                 li.innerHTML = `
                     <div class="mistake-header-row">
-                        <strong>${log.problem_id} - ${log.problem_title} ${ratingBadge}</strong>
+                        <strong>${esc(log.problem_id)} - ${esc(log.problem_title)} ${ratingBadge}</strong>
                         ${statusBadge}
                     </div>
                     <div class="mistake-header-row" style="margin-bottom: 12px;">
-                        <span class="mistake-badge ${mistakeClass}">${mistakeName}</span>
+                        <span class="mistake-badge ${esc(mistakeClass)}">${esc(mistakeName)}</span>
                     </div>
-                    <p class="mistake-notes">"${log.custom_notes || "No custom notes recorded."}"</p>
+                    <p class="mistake-notes">"${esc(log.custom_notes || "No custom notes recorded.")}"</p>
                 `;
                 logsList.appendChild(li);
             });
@@ -440,7 +466,7 @@ function loadUpsolveTracker() {
     
     container.innerHTML = '<p class="empty-list-msg">Loading contest tracking...</p>';
 
-    fetch(`${API_BASE_URL}/api/contests/tracker?handle=${document_handle}`)
+    fetch(`${API_BASE_URL}/api/contests/tracker?handle=${enc(document_handle)}`)
         .then(res => {
             if (!res.ok) throw new Error("Failed to load contest tracker");
             return res.json();
@@ -476,11 +502,136 @@ function renderContestTracker(data) {
 
         div.innerHTML = `
             <div class="upsolve-left">
-                <span class="upsolve-title">${contest.contest_name} (#${contest.contest_id})</span>
-                <span class="upsolve-meta">Participation: <strong>${contest.participation_type}</strong> | Submitted: ${contest.submitted_problems.join(", ") || "None"}</span>
+                <span class="upsolve-title"><a href="https://codeforces.com/contest/${contest.contest_id}" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">${esc(contest.contest_name)}</a> (#${contest.contest_id})</span>
+                <span class="upsolve-meta">Participation: <strong>${esc(contest.participation_type)}</strong> | Solved ${contest.solved_count}${contest.total_problems ? "/" + contest.total_problems : ""}</span>
+                <div class="prob-chips">${(contest.problems || []).map(p =>
+                    `<span class="chip ${p.status.toLowerCase()}" title="${esc(p.status.replace("_", " ").toLowerCase())}">${esc(p.index)}${p.rating ? " · " + p.rating : ""}</span>`).join("")}</div>
             </div>
-            <span class="upsolve-status ${statusClass}">${contest.c_status}</span>
+            <span class="upsolve-status ${statusClass}">C: ${esc(contest.c_status)}</span>
         `;
         container.appendChild(div);
     });
+}
+
+
+// ---------------------------------------------------------------- Insights
+function loadInsights() {
+    const body = document.getElementById("insights-body");
+    if (_cache.insights && (Date.now() - _cache.lastInsightsFetch) < _cache.CACHE_TTL * 5) {
+        renderInsights(_cache.insights);
+        return;
+    }
+    body.innerHTML = '<p class="empty-list-msg">Crunching your full submission history...</p>';
+    fetch(`${API_BASE_URL}/api/insights?handle=${enc(document_handle)}&tz=${TZ}`)
+        .then(async res => {
+            if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || "failed");
+            return res.json();
+        })
+        .then(d => { _cache.insights = d; _cache.lastInsightsFetch = Date.now(); renderInsights(d); })
+        .catch(err => {
+            console.error("Insights error:", err);
+            body.innerHTML = `<p class="empty-list-msg">Failed to load insights: ${esc(err.message)}</p>`;
+        });
+}
+
+function barRows(rows, labelKey, valueKey, fmt, cls) {
+    const max = Math.max(1, ...rows.map(r => r[valueKey]));
+    return rows.map(r => `<div class="bar-row"><span class="lbl" title="${esc(r[labelKey])}">${esc(r[labelKey])}</span>
+        <div class="bar-track"><div class="bar-fill ${cls ? cls(r) : ""}" style="width:${(100 * r[valueKey] / max).toFixed(1)}%"></div></div>
+        <span class="val">${esc(fmt ? fmt(r) : r[valueKey])}</span></div>`).join("");
+}
+
+function ratingChart(points) {
+    if (points.length < 2) return '<p class="empty-list-msg">Not enough rated contests yet.</p>';
+    const W = 640, H = 220, L = 36, R = 10, T = 10, B = 22;
+    const ts = points.map(p => p.t), rs = points.map(p => p.r);
+    const x0 = Math.min(...ts), x1 = Math.max(...ts);
+    const lo = Math.floor((Math.min(...rs) - 50) / 100) * 100, hi = Math.ceil((Math.max(...rs) + 50) / 100) * 100;
+    const X = t => L + (W - L - R) * (t - x0) / Math.max(1, x1 - x0);
+    const Y = r => T + (H - T - B) * (1 - (r - lo) / Math.max(1, hi - lo));
+    const step = Math.max(100, Math.ceil((hi - lo) / 4 / 100) * 100);
+    let grid = "";
+    for (let r = lo; r <= hi; r += step) grid += `<line class="grid" x1="${L}" x2="${W - R}" y1="${Y(r)}" y2="${Y(r)}"/><text x="${L - 6}" y="${Y(r) + 3}" text-anchor="end">${r}</text>`;
+    const yrs = [];
+    for (let y = new Date(x0 * 1000).getFullYear() + 1; y <= new Date(x1 * 1000).getFullYear(); y++) {
+        const t = Date.UTC(y, 0, 1) / 1000;
+        yrs.push(`<text x="${X(t)}" y="${H - 6}" text-anchor="middle">${y}</text>`);
+    }
+    const path = points.map((p, i) => `${i ? "L" : "M"}${X(p.t).toFixed(1)},${Y(p.r).toFixed(1)}`).join("");
+    const dots = points.map(p => `<circle cx="${X(p.t).toFixed(1)}" cy="${Y(p.r).toFixed(1)}" r="6" fill="transparent"><title>${esc(p.c)}\nRating ${p.r} (${p.d >= 0 ? "+" : ""}${p.d}) · rank ${p.rank}</title></circle>`).join("");
+    return `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Rating over time">${grid}${yrs.join("")}
+        <path d="${path}" fill="none" stroke="var(--accent-blue)" stroke-width="2" stroke-linejoin="round"/>${dots}</svg>`;
+}
+
+function heatmap(days) {
+    const mx = Math.max(1, ...days.map(d => d.ac));
+    const lvl = n => n === 0 ? "" : n <= mx * 0.25 ? "l1" : n <= mx * 0.5 ? "l2" : n <= mx * 0.75 ? "l3" : "l4";
+    // pad so the first column starts on Monday
+    const first = new Date(days[0].date + "T00:00:00Z").getUTCDay();
+    const pad = (first + 6) % 7;
+    return `<div class="heat" role="img" aria-label="Accepted submissions per day, last 26 weeks">${"<i style='visibility:hidden'></i>".repeat(pad)}${
+        days.map(d => `<i class="${lvl(d.ac)}" title="${d.date}: ${d.ac} AC"></i>`).join("")}</div>`;
+}
+
+function renderInsights(d) {
+    const t = d.totals, r = d.rating, st = d.streak;
+    const kpi = (h, v, s) => `<div class="ins-kpi"><h4>${h}</h4><div class="v">${v}</div><div class="s">${s || ""}</div></div>`;
+    const sign = n => (n >= 0 ? "+" : "") + n;
+    const dcls = n => n >= 0 ? "delta-up" : "delta-down";
+    let html = '<div class="ins-grid">' +
+        kpi("Problems solved", t.solved, `${t.solved_in_contest} during live contests`) +
+        kpi("Last 30 days", t.solved_last_30d, t.avg_rating_last_30d ? `avg difficulty ${t.avg_rating_last_30d}` : "") +
+        kpi("Streak", `${st.current}d`, `longest ${st.longest}d`) +
+        kpi("First-try solves", `${t.first_try_rate}%`, `AC rate ${t.ac_rate}% of ${t.submissions} subs`) +
+        (r.contests ? kpi("Last contest", `<span class="${dcls(r.last_delta)}">${sign(r.last_delta)}</span>`, esc(r.last_contest)) : "") +
+        (r.contests ? kpi("Last 5 contests", `<span class="${dcls(r.avg_delta_last5)}">${sign(r.avg_delta_last5)}</span>`, `avg change · ${r.positive_rate}% positive overall`) : "") +
+        kpi("Unfinished", t.attempted_unsolved, "attempted, never solved") +
+        (t.hardest ? kpi("Hardest solved", t.hardest.rating, esc(t.hardest.id + " " + t.hardest.name)) : "") +
+        '</div>';
+    if (t.history_truncated) html += '<p class="sync-note">Very large history: analysis covers your most recent 10,000 submissions.</p>';
+
+    html += `<div class="ins-card"><h3>Rating trajectory</h3><p class="hint">${r.contests} rated contests · peak ${r.peak || "-"} · best gain ${r.best_gain ? sign(r.best_gain.delta) : "-"} · best rank ${r.best_rank || "-"}. Hover a point for details.</p>${ratingChart(r.points || [])}</div>`;
+
+    html += `<div class="ins-card"><h3>Consistency</h3><p class="hint">Accepted submissions per day, last 26 weeks.</p>${heatmap(d.heatmap)}</div>`;
+
+    const wk = d.weekly, wmax = Math.max(1, ...wk.map(w => w.solved));
+    const hmax = Math.max(1, ...d.hours);
+    const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    html += `<div class="ins-two">
+        <div class="ins-card"><h3>Weekly volume</h3><p class="hint">New problems solved per week, last 12 weeks.</p>
+            <div class="vbars">${wk.map(w => `<div style="height:${(100 * w.solved / wmax).toFixed(0)}%" title="Week of ${w.week_start}: ${w.solved} solved, avg ${w.avg_rating || "-"}"></div>`).join("")}</div>
+            <div class="vlabels"><span>${wk[0].week_start}</span><span>this week</span></div></div>
+        <div class="ins-card"><h3>When you submit</h3><p class="hint">Submissions by local hour.</p>
+            <div class="vbars">${d.hours.map((h, i) => `<div style="height:${(100 * h / hmax).toFixed(0)}%" title="${i}:00 · ${h} submissions"></div>`).join("")}</div>
+            <div class="vlabels"><span>0h</span><span>6h</span><span>12h</span><span>18h</span><span>23h</span></div></div></div>`;
+
+    html += `<div class="ins-two">
+        <div class="ins-card"><h3>Solved by difficulty</h3><p class="hint">${t.unrated_solved} unrated problems not shown.</p>${barRows(d.rating_dist, "rating", "count")}</div>
+        <div class="ins-card"><h3>Weakest tags</h3><p class="hint">Lowest solve rate among tags you have tried 5+ times. Orange = under 60%.</p>
+            ${d.weak_tags.length ? barRows(d.weak_tags, "tag", "solve_rate", r => `${r.solve_rate}% · ${r.solved}/${r.attempted}`, r => r.solve_rate < 60 ? "warn" : "") : '<p class="empty-list-msg">Not enough data.</p>'}</div></div>`;
+
+    html += `<div class="ins-card"><h3>Tag breakdown</h3><p class="hint">Problems solved per tag (bar), with solve rate and average solved difficulty.</p>
+        ${barRows(d.tags.slice(0, 15), "tag", "solved", r => `${r.solved} · ${r.solve_rate}%${r.avg_rating ? " · ~" + r.avg_rating : ""}`)}</div>`;
+
+    const vmap = {OK: "Accepted", WRONG_ANSWER: "Wrong answer", TIME_LIMIT_EXCEEDED: "Time limit", RUNTIME_ERROR: "Runtime error", COMPILATION_ERROR: "Compile error", MEMORY_LIMIT_EXCEEDED: "Memory limit", CHALLENGED: "Hacked", IDLENESS_LIMIT_EXCEEDED: "Idleness"};
+    html += `<div class="ins-two">
+        <div class="ins-card"><h3>Verdicts</h3>${barRows(d.verdicts.map(v => ({...v, name: vmap[v.verdict] || v.verdict})), "name", "count")}</div>
+        <div class="ins-card"><h3>Languages & participation</h3>${barRows(d.languages, "lang", "count")}
+            <p class="hint" style="margin-top:10px">Accepted by mode: ${Object.entries(d.participation).map(([k, v]) => `${esc(k.toLowerCase())} ${v}`).join(" · ") || "-"}</p></div></div>`;
+
+    if (d.mistake_categories.length) {
+        html += `<div class="ins-card"><h3>Your logged mistakes</h3><p class="hint">From the reflection logs you saved here.</p>${
+            barRows(d.mistake_categories.map(m => ({...m, name: m.category.replace(/_/g, " ").toLowerCase()})), "name", "count")}</div>`;
+    }
+
+    const plist = (list, extra) => list.length ? `<ul class="prob-list">${list.map(p =>
+        `<li><span><a href="${cfLink(p)}" target="_blank" rel="noopener">${esc(p.id)} · ${esc(p.name)}</a><span class="tags">${esc((p.tags || []).join(", "))}</span></span>${extra(p)}</li>`).join("")}</ul>`
+        : '<p class="empty-list-msg">Nothing here.</p>';
+    html += `<div class="ins-two">
+        <div class="ins-card"><h3>Unfinished business</h3><p class="hint">Most recently attempted problems you never solved. Good upsolve candidates.</p>${
+            plist(d.stuck, p => `<span class="pill">${p.rating || "?"} · ${p.tries} tries</span>`)}</div>
+        <div class="ins-card"><h3>Solve next</h3><p class="hint">Unsolved problems rated ${d.grind_zone.min}-${d.grind_zone.max}, favouring your weak tags, then popularity.</p>${
+            plist(d.recommended, p => `<span class="pill ${p.targets_weak ? "weak" : ""}">${p.rating}${p.targets_weak ? " · weak tag" : ""}</span>`)}</div></div>`;
+
+    document.getElementById("insights-body").innerHTML = html;
 }

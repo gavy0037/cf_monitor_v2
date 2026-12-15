@@ -1,6 +1,6 @@
 from sqlalchemy import Column, Integer, String, Float, DateTime, Boolean, Text
-from datetime import datetime
 from database import Base
+from insights import utcnow
 
 class UserProfile(Base):
     __tablename__ = "user_profile"
@@ -8,7 +8,7 @@ class UserProfile(Base):
     cf_handle = Column(String, primary_key=True, index=True)
     current_rating = Column(Integer, default=0)
     max_rating = Column(Integer, default=0)
-    last_fetched = Column(DateTime, default=datetime.utcnow)
+    last_fetched = Column(DateTime, default=utcnow)
     last_backfill_date = Column(String, nullable=True)  # 'YYYY-MM-DD', tracks last successful backfill
 
 class DailyStats(Base):
@@ -19,7 +19,7 @@ class DailyStats(Base):
     accepted_count = Column(Integer, default=0)
     wa_count = Column(Integer, default=0)
     average_difficulty = Column(Float, default=0.0)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
 
 class ProblemLog(Base):
     __tablename__ = "problem_logs"
@@ -33,7 +33,7 @@ class ProblemLog(Base):
     mistake_category = Column(String, nullable=True)
     custom_notes = Column(Text, nullable=True)
     solved_date = Column(String, index=True) # 'YYYY-MM-DD'
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
 
 class CodeforcesContest(Base):
     __tablename__ = "codeforces_contests"
