@@ -50,3 +50,10 @@ class DashboardResponse(BaseModel):
     average_difficulty_today: float
     recent_submissions: List[dict]
     wa_today: int = 0
+
+
+class RevisitCreate(BaseModel):
+    handle: str
+    url: str
+    note: Optional[str] = None
+    tz: int = 0  # minutes east of UTC, so "added today" means the user's day

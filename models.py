@@ -42,3 +42,23 @@ class CodeforcesContest(Base):
     name = Column(String)
     start_time_seconds = Column(Integer)
     phase = Column(String)
+
+
+class RevisitProblem(Base):
+    """A problem the user wants to solve again. Shown 5-7 days after `added_date`."""
+    __tablename__ = "revisit_problems"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    handle = Column(String, index=True)
+    problem_id = Column(String, index=True)   # e.g. '1800C'
+    contest_id = Column(Integer)
+    problem_index = Column(String)
+    name = Column(String, nullable=True)
+    rating = Column(Integer, nullable=True)
+    tags = Column(String, nullable=True)      # comma separated
+    url = Column(String)
+    note = Column(Text, nullable=True)
+    added_date = Column(String, index=True)   # 'YYYY-MM-DD' (user's local day)
+    done = Column(Boolean, default=False)
+    done_date = Column(String, nullable=True)
+    created_at = Column(DateTime, default=utcnow)

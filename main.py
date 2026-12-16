@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import time
+from typing import Optional
 
 from database import engine, Base, get_db
 import models, schemas, cf_client
@@ -315,6 +316,135 @@ def get_insights(handle: str, tz: int = Query(0, ge=-840, le=840), db: Session =
     data["mistake_categories"] = sorted(({"category": k, "count": v} for k, v in cats.items()),
                                         key=lambda x: -x["count"])
     return data
+
+
+# ---------------------------------------------------------------- revisit
+
+REVISIT_FROM_DAYS = 5   # a problem becomes due this many days after it was added...
+REVISIT_UNTIL_DAYS = 7  # ...and stays due until this many days after
+
+_PROBLEM_URL_RES = [
+    re.compile(r"codeforces\.com/(?:problemset/problem|contest|gym)/(\d+)/(?:problem/)?([A-Za-z]\d?)"),
+    re.compile(r"codeforces\.com/(?:contest|gym)/(\d+)/problem/([A-Za-z]\d?)"),
+]
+
+
+def parse_problem_url(url: str):
+    """Returns (contest_id, index) from a Codeforces problem link, or None."""
+    for rx in _PROBLEM_URL_RES:
+        m = rx.search(url.strip())
+        if m:
+            return int(m.group(1)), m.group(2).upper()
+    return None
+
+
+def revisit_view(row: models.RevisitProblem, today: str) -> dict:
+    added = datetime.strptime(row.added_date, "%Y-%m-%d").date()
+    age = (datetime.strptime(today, "%Y-%m-%d").date() - added).days
+    if row.done:
+        state = "done"
+    elif age < REVISIT_FROM_DAYS:
+        state = "upcoming"
+    elif age <= REVISIT_UNTIL_DAYS:
+        state = "due"
+    else:
+        state = "missed"
+    return {
+        "id": row.id, "problem_id": row.problem_id, "contest_id": row.contest_id, "index": row.problem_index,
+        "name": row.name or row.problem_id, "rating": row.rating,
+        "tags": [t for t in (row.tags or "").split(",") if t], "url": row.url, "note": row.note,
+        "added_date": row.added_date, "age_days": age, "state": state,
+        "due_from": (added + timedelta(days=REVISIT_FROM_DAYS)).isoformat(),
+        "due_until": (added + timedelta(days=REVISIT_UNTIL_DAYS)).isoformat(),
+        "days_left": REVISIT_UNTIL_DAYS - age, "done_date": row.done_date,
+    }
+
+
+@app.post("/api/revisit")
+def add_revisit(body: schemas.RevisitCreate, db: Session = Depends(get_db)):
+    parsed = parse_problem_url(body.url)
+    if not parsed:
+        raise HTTPException(status_code=400, detail="That doesn't look like a Codeforces problem link "
+                            "(e.g. https://codeforces.com/problemset/problem/1800/C).")
+    cid, idx = parsed
+    pid = f"{cid}{idx}"
+    today = day_str(int(time.time()), body.tz)
+
+    existing = db.query(models.RevisitProblem).filter(
+        models.RevisitProblem.handle == body.handle, models.RevisitProblem.problem_id == pid,
+        models.RevisitProblem.done == False).first()  # noqa: E712
+    if existing:
+        raise HTTPException(status_code=409, detail=f"{pid} is already in your revisit list (added {existing.added_date}).")
+
+    name = rating = tags = None
+    try:  # best-effort enrichment; the link alone is enough
+        for p in cf_client.get_problemset().get("problems", []):
+            if p.get("contestId") == cid and p.get("index") == idx:
+                name, rating, tags = p.get("name"), p.get("rating"), ",".join(p.get("tags", []))
+                break
+    except cf_client.CFError:
+        pass
+
+    row = models.RevisitProblem(
+        handle=body.handle, problem_id=pid, contest_id=cid, problem_index=idx, name=name, rating=rating, tags=tags,
+        url=f"https://codeforces.com/{'gym' if cid >= GYM_MIN_ID else 'problemset/problem'}/{cid}/{'problem/' if cid >= GYM_MIN_ID else ''}{idx}",
+        note=(body.note or None), added_date=today, done=False)
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return revisit_view(row, today)
+
+
+@app.get("/api/revisit")
+def list_revisit(handle: str, tz: int = Query(0, ge=-840, le=840), db: Session = Depends(get_db)):
+    today = day_str(int(time.time()), tz)
+    rows = db.query(models.RevisitProblem).filter(models.RevisitProblem.handle == handle) \
+             .order_by(models.RevisitProblem.added_date.asc(), models.RevisitProblem.id.asc()).all()
+    groups = {"due": [], "upcoming": [], "missed": [], "done": []}
+    for r in rows:
+        v = revisit_view(r, today)
+        groups[v["state"]].append(v)
+    groups["due"].sort(key=lambda v: v["days_left"])           # most urgent first
+    groups["missed"].reverse()
+    groups["done"].sort(key=lambda v: v["done_date"] or "", reverse=True)
+    groups["done"] = groups["done"][:20]
+    groups["counts"] = {k: len(groups[k]) for k in ("due", "upcoming", "missed", "done")}
+    groups["window"] = {"from": REVISIT_FROM_DAYS, "until": REVISIT_UNTIL_DAYS}
+    return groups
+
+
+def _own_revisit(db: Session, rid: int, handle: str) -> models.RevisitProblem:
+    row = db.query(models.RevisitProblem).filter(models.RevisitProblem.id == rid,
+                                                 models.RevisitProblem.handle == handle).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Not found")
+    return row
+
+
+@app.post("/api/revisit/{rid}/done")
+def finish_revisit(rid: int, handle: str, tz: int = Query(0, ge=-840, le=840), db: Session = Depends(get_db)):
+    row = _own_revisit(db, rid, handle)
+    row.done = True
+    row.done_date = day_str(int(time.time()), tz)
+    db.commit()
+    return revisit_view(row, row.done_date)
+
+
+@app.post("/api/revisit/{rid}/reopen")
+def reopen_revisit(rid: int, handle: str, tz: int = Query(0, ge=-840, le=840), db: Session = Depends(get_db)):
+    """Restart the 5-7 day window from today (use for a missed or re-failed problem)."""
+    row = _own_revisit(db, rid, handle)
+    row.done, row.done_date = False, None
+    row.added_date = day_str(int(time.time()), tz)
+    db.commit()
+    return revisit_view(row, row.added_date)
+
+
+@app.delete("/api/revisit/{rid}")
+def delete_revisit(rid: int, handle: str, db: Session = Depends(get_db)):
+    db.delete(_own_revisit(db, rid, handle))
+    db.commit()
+    return {"deleted": rid}
 
 
 # --------------------------------------------------------------- contests

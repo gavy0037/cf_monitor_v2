@@ -34,6 +34,7 @@ document.addEventListener("DOMContentLoaded", () => {
     checkLoginState();
     initNavigation();
     initForms();
+    initRevisit();
 
     document.getElementById("refresh-btn").addEventListener("click", () => {
         syncData();
@@ -106,6 +107,7 @@ function handleLogin(e) {
             _cache.insights = null;
             showAppScreen();
             renderDashboard(dashData);
+            refreshRevisitSummary();
         })
         .catch(err => {
             console.error("Login error:", err);
@@ -162,6 +164,8 @@ function initNavigation() {
             // Load data specific to the section
             if (targetId === "history-section" && document_handle) {
                 loadHistory();
+            } else if (targetId === "revisit-section" && document_handle) {
+                loadRevisit();
             } else if (targetId === "insights-section" && document_handle) {
                 loadInsights();
             } else if (targetId === "upsolve-section" && document_handle) {
@@ -174,6 +178,7 @@ function initNavigation() {
 // Initial dashboard load
 function initDashboard() {
     if (!document_handle) return;
+    refreshRevisitSummary();
     
     fetch(`${API_BASE_URL}/api/dashboard?handle=${enc(document_handle)}&tz=${TZ}`)
         .then(res => {
@@ -662,4 +667,109 @@ function renderInsights(d) {
             plist(d.recommended, p => `<span class="pill ${p.targets_weak ? "weak" : ""}">${p.rating}${p.targets_weak ? " · weak tag" : ""}</span>`)}</div></div>`;
 
     document.getElementById("insights-body").innerHTML = html;
+}
+
+
+// ---------------------------------------------------------------- Revisit queue
+function initRevisit() {
+    document.getElementById("revisit-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const url = document.getElementById("revisit-url").value.trim();
+        const note = document.getElementById("revisit-note").value.trim();
+        fetch(`${API_BASE_URL}/api/revisit`, {
+            method: "POST", headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({handle: document_handle, url, note: note || null, tz: TZ})
+        })
+        .then(async res => {
+            const body = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(body.detail || "Could not add problem");
+            return body;
+        })
+        .then(p => {
+            e.target.reset();
+            toast(`${p.name} added. Due ${p.due_from} to ${p.due_until}.`);
+            loadRevisit();
+            refreshRevisitSummary();
+        })
+        .catch(err => toast(err.message, "err"));
+    });
+    document.getElementById("due-banner-go").addEventListener("click", () =>
+        document.querySelector('[data-target="revisit-section"]').click());
+}
+
+function revisitAction(id, action) {
+    const q = `handle=${enc(document_handle)}&tz=${TZ}`;
+    const req = action === "delete"
+        ? fetch(`${API_BASE_URL}/api/revisit/${id}?${q}`, {method: "DELETE"})
+        : fetch(`${API_BASE_URL}/api/revisit/${id}/${action}?${q}`, {method: "POST"});
+    req.then(res => { if (!res.ok) throw new Error(); })
+       .then(() => { loadRevisit(); refreshRevisitSummary(); })
+       .catch(() => toast("Action failed (is the database up?)", "err"));
+}
+
+function refreshRevisitSummary() {
+    if (!document_handle) return;
+    fetch(`${API_BASE_URL}/api/revisit?handle=${enc(document_handle)}&tz=${TZ}`)
+        .then(res => res.ok ? res.json() : null)
+        .then(d => {
+            const badge = document.getElementById("revisit-badge");
+            const banner = document.getElementById("due-banner");
+            const n = d ? d.counts.due : 0;
+            badge.hidden = n === 0;
+            badge.innerText = n;
+            banner.hidden = n === 0;
+            if (n) {
+                document.getElementById("due-banner-title").innerText = `${n} problem${n > 1 ? "s" : ""} due to revisit`;
+                document.getElementById("due-banner-list").innerText = d.due.slice(0, 4).map(p => p.name).join(" · ") + (n > 4 ? ` · +${n - 4} more` : "");
+            }
+        })
+        .catch(() => {}); // DB may be down; the dashboard must still work
+}
+
+function loadRevisit() {
+    const body = document.getElementById("revisit-body");
+    fetch(`${API_BASE_URL}/api/revisit?handle=${enc(document_handle)}&tz=${TZ}`)
+        .then(async res => {
+            if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || "failed");
+            return res.json();
+        })
+        .then(d => renderRevisit(d))
+        .catch(err => { body.innerHTML = `<div class="empty-state"><strong>Revisit list unavailable</strong>${esc(err.message)}</div>`; });
+}
+
+function revisitCard(p) {
+    const when = p.state === "due" ? (p.days_left === 0 ? "due today (last day)" : `${p.days_left} day${p.days_left > 1 ? "s" : ""} left`)
+        : p.state === "upcoming" ? `due ${p.due_from}`
+        : p.state === "missed" ? `missed (was due until ${p.due_until})`
+        : `solved ${p.done_date}`;
+    const meta = [p.problem_id, p.rating ? `rated ${p.rating}` : "", p.tags.slice(0, 3).join(", ")].filter(Boolean).join(" · ");
+    const pct = Math.min(100, Math.round(100 * p.age_days / 5));
+    const btns = p.state === "done"
+        ? `<button class="btn-sm" data-act="reopen" data-id="${p.id}">Reopen</button>`
+        : `${p.state === "due" ? `<a class="btn-sm go" href="${esc(p.url)}" target="_blank" rel="noopener">Solve</a>` : ""}
+           ${p.state === "missed" ? `<button class="btn-sm" data-act="reopen" data-id="${p.id}" title="Restart the 5-7 day window from today">Re-queue</button>` : ""}
+           <button class="btn-sm" data-act="done" data-id="${p.id}">Mark solved</button>`;
+    return `<div class="rv-card ${p.state}">
+        <div class="rv-main">
+            <a class="rv-title" href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.name)}</a>
+            <div class="rv-meta">${esc(meta)} · added ${esc(p.added_date)}</div>
+            ${p.note ? `<div class="rv-note">${esc(p.note)}</div>` : ""}
+            ${p.state === "upcoming" ? `<div class="rv-progress" title="Days until due"><i style="width:${pct}%"></i></div>` : ""}
+        </div>
+        <span class="rv-when">${esc(when)}</span>
+        <div class="rv-actions">${btns}<button class="btn-sm danger" data-act="delete" data-id="${p.id}" aria-label="Remove">Remove</button></div>
+    </div>`;
+}
+
+function renderRevisit(d) {
+    const body = document.getElementById("revisit-body");
+    const block = (title, hint, list, emptyMsg) => `<div class="rv-section"><div class="rv-head"><h3>${title}</h3><span>${hint}</span></div>${
+        list.length ? list.map(revisitCard).join("") : `<div class="empty-state">${emptyMsg}</div>`}</div>`;
+    let html = block("Due now", `${d.counts.due} · days ${d.window.from}-${d.window.until} after adding`, d.due,
+        "<strong>Nothing due</strong>Problems appear here 5 days after you add them.");
+    html += block("Upcoming", `${d.counts.upcoming} queued`, d.upcoming, "<strong>Queue is empty</strong>Paste a problem link above to add one.");
+    if (d.missed.length) html += block("Missed", "past day 7. Re-queue to restart the window", d.missed, "");
+    if (d.done.length) html += block("Solved again", `latest ${d.done.length}`, d.done, "");
+    body.innerHTML = html;
+    body.querySelectorAll("[data-act]").forEach(b => b.addEventListener("click", () => revisitAction(b.dataset.id, b.dataset.act)));
 }
