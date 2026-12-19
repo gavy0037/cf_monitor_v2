@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List
 from datetime import datetime
 
@@ -56,4 +56,4 @@ class RevisitCreate(BaseModel):
     handle: str
     url: str
     note: Optional[str] = None
-    tz: int = 0  # minutes east of UTC, so "added today" means the user's day
+    tz: int = Field(0, ge=-840, le=840)  # minutes east of UTC, so "added today" means the user's day

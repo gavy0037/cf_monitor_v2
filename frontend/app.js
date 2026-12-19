@@ -1,4 +1,6 @@
 let document_handle = "";
+let _sessionEpoch = 0; // bumped on login/logout to discard stale responses even for the same handle
+let _revisitSeq = 0;   // bumped on revisit list/summary fetches and resets so stale reads never overwrite newer ones
 const API_BASE_URL = ""; // Relative URL since we mount the frontend on FastAPI
 
 const TZ = -new Date().getTimezoneOffset(); // minutes east of UTC; "today" follows the browser
@@ -100,11 +102,17 @@ function handleLogin(e) {
 
     Promise.all([dashPromise, backfillPromise])
         .then(([dashData]) => {
+            _sessionEpoch++;
             document_handle = dashData.cf_handle; // canonical casing from Codeforces
             localStorage.setItem("cf_handle", document_handle);
             _cache.history = null;
             _cache.contestTracker = null;
             _cache.insights = null;
+            _cache.lastInsightsFetch = 0;
+            _cache.lastHistoryFetch = 0;
+            _cache.lastTrackerFetch = 0;
+            resetRevisitUI();
+            resetActiveSection();
             showAppScreen();
             renderDashboard(dashData);
             refreshRevisitSummary();
@@ -121,23 +129,58 @@ function handleLogin(e) {
         });
 }
 
+function resetActiveSection() {
+    document.querySelectorAll(".menu-btn").forEach(b =>
+        b.classList.toggle("active", b.getAttribute("data-target") === "dashboard-section"));
+    document.querySelectorAll(".content-section").forEach(sec =>
+        sec.classList.toggle("active", sec.id === "dashboard-section"));
+}
+
 // Logout
 function logout() {
+    _sessionEpoch++;
     localStorage.removeItem("cf_handle");
     document_handle = "";
     _cache.history = null;
     _cache.contestTracker = null;
     _cache.insights = null;
+    _cache.lastInsightsFetch = 0;
+    _cache.lastHistoryFetch = 0;
+    _cache.lastTrackerFetch = 0;
+    resetRevisitUI();
+    resetActiveSection();
     showLoginScreen();
     
     // Clear display values
-    document.getElementById("cf-handle-display").innerText = "-";
-    document.getElementById("avatar-img").hidden = true;
-    document.getElementById("header-sub").innerText = "";
-    document.getElementById("stat-rating").innerText = "-";
-    document.getElementById("stat-solved-today").innerText = "0";
-    document.getElementById("stat-avg-diff").innerText = "0";
-    document.getElementById("submissions-list-display").innerHTML = '<li class="empty-list-msg">Sync to view your submissions today.</li>';
+    const setText = (id, v) => { const el = document.getElementById(id); if (el) el.innerText = v; };
+    const setHtml = (id, v) => { const el = document.getElementById(id); if (el) el.innerHTML = v; };
+    setText("cf-handle-display", "-");
+    const av = document.getElementById("avatar-img");
+    if (av) av.hidden = true;
+    setText("header-sub", "");
+    const rank = document.getElementById("rank-badge-display");
+    if (rank) { rank.innerText = "newbie"; rank.className = "rank-badge"; }
+    setText("stat-rating", "-");
+    setText("stat-solved-today", "0");
+    setText("stat-avg-diff", "0");
+    setText("stat-max-rating", "-");
+    setText("stat-max-rank", "");
+    setText("stat-week", "0");
+    setText("subs-title", "Submissions Today");
+    setHtml("sub-stats-badges", '<span class="badge ac-badge">AC: 0</span><span class="badge wa-badge">WA: 0</span>');
+    setHtml("submissions-list-display", '<li class="empty-list-msg">Sync to view your submissions today.</li>');
+    setHtml("history-timeline-list", '<p class="empty-list-msg">No historical activity logged yet.</p>');
+    setHtml("history-detail-content", '<p class="empty-list-msg">Click on any day in the activity timeline to inspect the details.</p>');
+    setText("history-detail-date", "Select a day");
+    setHtml("insights-body", '<p class="empty-list-msg">Open this tab to load insights.</p>');
+    setHtml("upsolve-list-display", '<p class="empty-list-msg">Loading upsolve tracking...</p>');
+    const qf = document.getElementById("quick-log-form");
+    if (qf) qf.reset();
+    const ff = document.getElementById("full-log-form");
+    if (ff) ff.reset();
+    const refreshBtn = document.getElementById("refresh-btn");
+    if (refreshBtn) { refreshBtn.disabled = false; refreshBtn.classList.remove("loading"); }
+    setText("refresh-label", "Sync from Codeforces");
 }
 
 // Sidebar Navigation
@@ -178,14 +221,21 @@ function initNavigation() {
 // Initial dashboard load
 function initDashboard() {
     if (!document_handle) return;
+    const epoch = _sessionEpoch;
+    const handle = document_handle;
     refreshRevisitSummary();
     
-    fetch(`${API_BASE_URL}/api/dashboard?handle=${enc(document_handle)}&tz=${TZ}`)
+    fetch(`${API_BASE_URL}/api/dashboard?handle=${enc(handle)}&tz=${TZ}`)
         .then(res => {
             if (!res.ok) throw new Error("Failed to load dashboard data");
             return res.json();
         })
         .then(data => {
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
+            if (data.cf_handle && data.cf_handle !== document_handle) {
+                document_handle = data.cf_handle;
+                localStorage.setItem("cf_handle", document_handle);
+            }
             renderDashboard(data);
         })
         .catch(err => {
@@ -196,26 +246,35 @@ function initDashboard() {
 // Full Sync from Codeforces API
 function syncData() {
     if (!document_handle) return;
+    const epoch = _sessionEpoch;
+    const handle = document_handle;
 
     const refreshBtn = document.getElementById("refresh-btn");
     refreshBtn.disabled = true;
     refreshBtn.classList.add("loading");
     document.getElementById("refresh-label").innerText = "Syncing...";
 
-    fetch(`${API_BASE_URL}/api/dashboard?handle=${enc(document_handle)}&tz=${TZ}`)
+    fetch(`${API_BASE_URL}/api/dashboard?handle=${enc(handle)}&tz=${TZ}`)
         .then(res => {
             if (!res.ok) throw new Error("Sync failed");
             return res.json();
         })
         .then(data => {
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
+            if (data.cf_handle && data.cf_handle !== document_handle) {
+                document_handle = data.cf_handle;
+                localStorage.setItem("cf_handle", document_handle);
+            }
             renderDashboard(data);
             toast("Synced with Codeforces");
         })
         .catch(err => {
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
             console.error("Sync error:", err);
             toast("Sync failed. Codeforces may be busy, try again shortly.", "err");
         })
         .finally(() => {
+            if (epoch !== _sessionEpoch) return;
             refreshBtn.disabled = false;
             refreshBtn.classList.remove("loading");
             document.getElementById("refresh-label").innerText = "Sync from Codeforces";
@@ -360,18 +419,22 @@ function loadHistory() {
     }
     
     timeline.innerHTML = '<p class="empty-list-msg">Loading history...</p>';
+    const epoch = _sessionEpoch;
+    const handle = document_handle;
 
-    fetch(`${API_BASE_URL}/api/history?handle=${enc(document_handle)}`)
+    fetch(`${API_BASE_URL}/api/history?handle=${enc(handle)}`)
         .then(res => {
             if (!res.ok) throw new Error("Failed to load history");
             return res.json();
         })
         .then(data => {
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
             _cache.history = data;
             _cache.lastHistoryFetch = Date.now();
             renderHistoryTimeline(data);
         })
         .catch(err => {
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
             console.error("History loading error:", err);
             timeline.innerHTML = '<p class="empty-list-msg">Failed to load history.</p>';
         });
@@ -414,13 +477,16 @@ function loadDayDetails(date) {
     
     detailDate.innerText = date;
     detailPanel.innerHTML = '<p class="empty-list-msg">Loading day details...</p>';
+    const epoch = _sessionEpoch;
+    const handle = document_handle;
 
-    fetch(`${API_BASE_URL}/api/history/${date}?handle=${enc(document_handle)}`)
+    fetch(`${API_BASE_URL}/api/history/${date}?handle=${enc(handle)}`)
         .then(res => {
             if (!res.ok) throw new Error("Failed to load day details");
             return res.json();
         })
         .then(data => {
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
             detailPanel.innerHTML = "";
             const stats = data.stats || { accepted_count: 0, average_difficulty: 0 };
             
@@ -481,6 +547,7 @@ function loadDayDetails(date) {
             detailPanel.appendChild(logsList);
         })
         .catch(err => {
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
             console.error("Day details error:", err);
             detailPanel.innerHTML = '<p class="empty-list-msg">Failed to load day details.</p>';
         });
@@ -498,18 +565,22 @@ function loadUpsolveTracker() {
     }
     
     container.innerHTML = skeleton(5);
+    const epoch = _sessionEpoch;
+    const handle = document_handle;
 
-    fetch(`${API_BASE_URL}/api/contests/tracker?handle=${enc(document_handle)}`)
+    fetch(`${API_BASE_URL}/api/contests/tracker?handle=${enc(handle)}`)
         .then(res => {
             if (!res.ok) throw new Error("Failed to load contest tracker");
             return res.json();
         })
         .then(data => {
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
             _cache.contestTracker = data;
             _cache.lastTrackerFetch = Date.now();
             renderContestTracker(data);
         })
         .catch(err => {
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
             console.error("Contest tracker error:", err);
             container.innerHTML = '<p class="empty-list-msg">Failed to load contest tracking data.</p>';
         });
@@ -555,13 +626,19 @@ function loadInsights() {
         return;
     }
     body.innerHTML = '<p class="empty-list-msg">Crunching your full submission history...</p>' + skeleton(6);
-    fetch(`${API_BASE_URL}/api/insights?handle=${enc(document_handle)}&tz=${TZ}`)
+    const epoch = _sessionEpoch;
+    const handle = document_handle;
+    fetch(`${API_BASE_URL}/api/insights?handle=${enc(handle)}&tz=${TZ}`)
         .then(async res => {
             if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || "failed");
             return res.json();
         })
-        .then(d => { _cache.insights = d; _cache.lastInsightsFetch = Date.now(); renderInsights(d); })
+        .then(d => {
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
+            _cache.insights = d; _cache.lastInsightsFetch = Date.now(); renderInsights(d);
+        })
         .catch(err => {
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
             console.error("Insights error:", err);
             body.innerHTML = `<p class="empty-list-msg">Failed to load insights: ${esc(err.message)}</p>`;
         });
@@ -671,14 +748,56 @@ function renderInsights(d) {
 
 
 // ---------------------------------------------------------------- Revisit queue
+function resetRevisitUI() {
+    _revisitSeq++;
+    const badge = document.getElementById("revisit-badge");
+    const banner = document.getElementById("due-banner");
+    const title = document.getElementById("due-banner-title");
+    const list = document.getElementById("due-banner-list");
+    const body = document.getElementById("revisit-body");
+    const form = document.getElementById("revisit-form");
+    if (badge) { badge.hidden = true; badge.innerText = "0"; }
+    if (banner) banner.hidden = true;
+    if (title) title.innerText = "";
+    if (list) list.innerText = "";
+    if (body) body.innerHTML = skeleton(2);
+    if (form) {
+        form.reset();
+        const btn = form.querySelector('button[type="submit"]');
+        if (btn) btn.disabled = false;
+    }
+}
+
+function updateRevisitSummary(d) {
+    const badge = document.getElementById("revisit-badge");
+    const banner = document.getElementById("due-banner");
+    const n = d && d.counts ? d.counts.due : 0;
+    badge.hidden = n === 0;
+    badge.innerText = n;
+    banner.hidden = n === 0;
+    if (n) {
+        document.getElementById("due-banner-title").innerText = `${n} problem${n > 1 ? "s" : ""} due to revisit`;
+        document.getElementById("due-banner-list").innerText = d.due.slice(0, 4).map(p => p.name).join(" · ") + (n > 4 ? ` · +${n - 4} more` : "");
+    } else {
+        document.getElementById("due-banner-title").innerText = "";
+        document.getElementById("due-banner-list").innerText = "";
+    }
+}
+
 function initRevisit() {
     document.getElementById("revisit-form").addEventListener("submit", (e) => {
         e.preventDefault();
+        if (!document_handle) return;
+        const epoch = _sessionEpoch;
+        const handle = document_handle;
+        const form = e.target;
+        const btn = form.querySelector('button[type="submit"]');
         const url = document.getElementById("revisit-url").value.trim();
         const note = document.getElementById("revisit-note").value.trim();
+        if (btn) btn.disabled = true;
         fetch(`${API_BASE_URL}/api/revisit`, {
             method: "POST", headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({handle: document_handle, url, note: note || null, tz: TZ})
+            body: JSON.stringify({handle, url, note: note || null, tz: TZ})
         })
         .then(async res => {
             const body = await res.json().catch(() => ({}));
@@ -686,64 +805,94 @@ function initRevisit() {
             return body;
         })
         .then(p => {
-            e.target.reset();
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
+            form.reset();
             toast(`${p.name} added. Due ${p.due_from} to ${p.due_until}.`);
             loadRevisit();
-            refreshRevisitSummary();
         })
-        .catch(err => toast(err.message, "err"));
+        .catch(err => {
+            if (epoch === _sessionEpoch && handle === document_handle) toast(err.message, "err");
+        })
+        .finally(() => {
+            if (epoch === _sessionEpoch && handle === document_handle && btn) btn.disabled = false;
+        });
     });
     document.getElementById("due-banner-go").addEventListener("click", () =>
         document.querySelector('[data-target="revisit-section"]').click());
 }
 
-function revisitAction(id, action) {
-    const q = `handle=${enc(document_handle)}&tz=${TZ}`;
+function revisitAction(id, action, btn = null) {
+    if (!document_handle) return;
+    const epoch = _sessionEpoch;
+    const handle = document_handle;
+    const card = btn && btn.closest ? btn.closest(".rv-card") : null;
+    const actionBtns = card ? Array.from(card.querySelectorAll("[data-act]")) : (btn ? [btn] : []);
+    actionBtns.forEach(b => { b.disabled = true; });
+    const q = `handle=${enc(handle)}&tz=${TZ}`;
     const req = action === "delete"
         ? fetch(`${API_BASE_URL}/api/revisit/${id}?${q}`, {method: "DELETE"})
         : fetch(`${API_BASE_URL}/api/revisit/${id}/${action}?${q}`, {method: "POST"});
-    req.then(res => { if (!res.ok) throw new Error(); })
-       .then(() => { loadRevisit(); refreshRevisitSummary(); })
-       .catch(() => toast("Action failed (is the database up?)", "err"));
+    req.then(async res => {
+            if (!res.ok) {
+                const body = await res.json().catch(() => ({}));
+                throw new Error(body.detail || "Action failed (is the database up?)");
+            }
+        })
+       .then(() => {
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
+            loadRevisit();
+        })
+       .catch(err => {
+            if (epoch !== _sessionEpoch || handle !== document_handle) return;
+            actionBtns.forEach(b => { b.disabled = false; });
+            toast(err.message || "Action failed (is the database up?)", "err");
+        });
 }
 
 function refreshRevisitSummary() {
     if (!document_handle) return;
-    fetch(`${API_BASE_URL}/api/revisit?handle=${enc(document_handle)}&tz=${TZ}`)
+    const epoch = _sessionEpoch;
+    const seq = ++_revisitSeq;
+    const handle = document_handle;
+    fetch(`${API_BASE_URL}/api/revisit?handle=${enc(handle)}&tz=${TZ}`)
         .then(res => res.ok ? res.json() : null)
         .then(d => {
-            const badge = document.getElementById("revisit-badge");
-            const banner = document.getElementById("due-banner");
-            const n = d ? d.counts.due : 0;
-            badge.hidden = n === 0;
-            badge.innerText = n;
-            banner.hidden = n === 0;
-            if (n) {
-                document.getElementById("due-banner-title").innerText = `${n} problem${n > 1 ? "s" : ""} due to revisit`;
-                document.getElementById("due-banner-list").innerText = d.due.slice(0, 4).map(p => p.name).join(" · ") + (n > 4 ? ` · +${n - 4} more` : "");
-            }
+            if (epoch !== _sessionEpoch || seq !== _revisitSeq || handle !== document_handle) return;
+            updateRevisitSummary(d);
         })
         .catch(() => {}); // DB may be down; the dashboard must still work
 }
 
 function loadRevisit() {
+    if (!document_handle) return;
+    const epoch = _sessionEpoch;
+    const seq = ++_revisitSeq;
+    const handle = document_handle;
     const body = document.getElementById("revisit-body");
-    fetch(`${API_BASE_URL}/api/revisit?handle=${enc(document_handle)}&tz=${TZ}`)
+    body.innerHTML = skeleton(2);
+    fetch(`${API_BASE_URL}/api/revisit?handle=${enc(handle)}&tz=${TZ}`)
         .then(async res => {
             if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || "failed");
             return res.json();
         })
-        .then(d => renderRevisit(d))
-        .catch(err => { body.innerHTML = `<div class="empty-state"><strong>Revisit list unavailable</strong>${esc(err.message)}</div>`; });
+        .then(d => {
+            if (epoch !== _sessionEpoch || seq !== _revisitSeq || handle !== document_handle) return;
+            updateRevisitSummary(d);
+            renderRevisit(d);
+        })
+        .catch(err => {
+            if (epoch !== _sessionEpoch || seq !== _revisitSeq || handle !== document_handle) return;
+            body.innerHTML = `<div class="empty-state"><strong>Revisit list unavailable</strong>${esc(err.message)}</div>`;
+        });
 }
 
-function revisitCard(p) {
+function revisitCard(p, windowFrom = 5) {
     const when = p.state === "due" ? (p.days_left === 0 ? "due today (last day)" : `${p.days_left} day${p.days_left > 1 ? "s" : ""} left`)
         : p.state === "upcoming" ? `due ${p.due_from}`
         : p.state === "missed" ? `missed (was due until ${p.due_until})`
         : `solved ${p.done_date}`;
     const meta = [p.problem_id, p.rating ? `rated ${p.rating}` : "", p.tags.slice(0, 3).join(", ")].filter(Boolean).join(" · ");
-    const pct = Math.min(100, Math.round(100 * p.age_days / 5));
+    const pct = Math.max(0, Math.min(100, Math.round(100 * p.age_days / Math.max(1, windowFrom))));
     const btns = p.state === "done"
         ? `<button class="btn-sm" data-act="reopen" data-id="${p.id}">Reopen</button>`
         : `${p.state === "due" ? `<a class="btn-sm go" href="${esc(p.url)}" target="_blank" rel="noopener">Solve</a>` : ""}
@@ -763,13 +912,14 @@ function revisitCard(p) {
 
 function renderRevisit(d) {
     const body = document.getElementById("revisit-body");
+    const windowFrom = (d.window && d.window.from) || 5;
     const block = (title, hint, list, emptyMsg) => `<div class="rv-section"><div class="rv-head"><h3>${title}</h3><span>${hint}</span></div>${
-        list.length ? list.map(revisitCard).join("") : `<div class="empty-state">${emptyMsg}</div>`}</div>`;
+        list.length ? list.map(p => revisitCard(p, windowFrom)).join("") : `<div class="empty-state">${emptyMsg}</div>`}</div>`;
     let html = block("Due now", `${d.counts.due} · days ${d.window.from}-${d.window.until} after adding`, d.due,
         "<strong>Nothing due</strong>Problems appear here 5 days after you add them.");
     html += block("Upcoming", `${d.counts.upcoming} queued`, d.upcoming, "<strong>Queue is empty</strong>Paste a problem link above to add one.");
     if (d.missed.length) html += block("Missed", "past day 7. Re-queue to restart the window", d.missed, "");
     if (d.done.length) html += block("Solved again", `latest ${d.done.length}`, d.done, "");
     body.innerHTML = html;
-    body.querySelectorAll("[data-act]").forEach(b => b.addEventListener("click", () => revisitAction(b.dataset.id, b.dataset.act)));
+    body.querySelectorAll("[data-act]").forEach(b => b.addEventListener("click", () => revisitAction(b.dataset.id, b.dataset.act, b)));
 }

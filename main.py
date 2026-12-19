@@ -2,6 +2,7 @@ from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
@@ -323,19 +324,78 @@ def get_insights(handle: str, tz: int = Query(0, ge=-840, le=840), db: Session =
 REVISIT_FROM_DAYS = 5   # a problem becomes due this many days after it was added...
 REVISIT_UNTIL_DAYS = 7  # ...and stays due until this many days after
 
+_GROUP_PROBLEM_URL_RE = re.compile(
+    r"^(?:https?://)?(?:(?:www|m\d*)\.)?codeforces\.com/"
+    r"group/([A-Za-z0-9]+)/contest/(\d+)/problem/([A-Za-z][A-Za-z0-9]{0,2})(?:/?(?:[?#]|$))",
+    re.IGNORECASE,
+)
 _PROBLEM_URL_RES = [
-    re.compile(r"codeforces\.com/(?:problemset/problem|contest|gym)/(\d+)/(?:problem/)?([A-Za-z]\d?)"),
-    re.compile(r"codeforces\.com/(?:contest|gym)/(\d+)/problem/([A-Za-z]\d?)"),
+    re.compile(
+        r"^(?:https?://)?(?:(?:www|m\d*)\.)?codeforces\.com/"
+        r"(?:contest|gym)/(\d+)/problem/([A-Za-z][A-Za-z0-9]{0,2})(?:/?(?:[?#]|$))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:https?://)?(?:(?:www|m\d*)\.)?codeforces\.com/"
+        r"problemset/problem/(\d+)/([A-Za-z][A-Za-z0-9]{0,2})(?:/?(?:[?#]|$))",
+        re.IGNORECASE,
+    ),
 ]
 
 
+def _is_group_url(url: Optional[str]) -> bool:
+    return bool(url and url.startswith("https://codeforces.com/group/"))
+
+
+def normalize_revisit_handle(handle: str) -> str:
+    h = (handle or "").strip().lower()
+    if not h:
+        raise HTTPException(status_code=400, detail="Handle is required.")
+    return h
+
+
 def parse_problem_url(url: str):
-    """Returns (contest_id, index) from a Codeforces problem link, or None."""
+    """Returns (contest_id, index, canonical_url) from a Codeforces problem link, or None."""
+    s = (url or "").strip()
+    m = _GROUP_PROBLEM_URL_RE.match(s)
+    if m:
+        gid, cid, idx = m.group(1), int(m.group(2)), m.group(3).upper()
+        if cid <= 0:
+            return None
+        return cid, idx, f"https://codeforces.com/group/{gid}/contest/{cid}/problem/{idx}"
     for rx in _PROBLEM_URL_RES:
-        m = rx.search(url.strip())
+        m = rx.match(s)
         if m:
-            return int(m.group(1)), m.group(2).upper()
+            cid, idx = int(m.group(1)), m.group(2).upper()
+            if cid <= 0:
+                return None
+            if cid >= GYM_MIN_ID:
+                canon_url = f"https://codeforces.com/gym/{cid}/problem/{idx}"
+            else:
+                canon_url = f"https://codeforces.com/problemset/problem/{cid}/{idx}"
+            return cid, idx, canon_url
     return None
+
+
+def _find_active_revisit(db: Session, norm_handle: str, pid: str, canon_url: str,
+                         exclude_id: Optional[int] = None) -> Optional[models.RevisitProblem]:
+    q = db.query(models.RevisitProblem).filter(
+        func.lower(models.RevisitProblem.handle) == norm_handle,
+        models.RevisitProblem.done.is_not(True),
+    )
+    if _is_group_url(canon_url):
+        q = q.filter(models.RevisitProblem.url == canon_url)
+    else:
+        q = q.filter(
+            models.RevisitProblem.problem_id == pid,
+            or_(
+                models.RevisitProblem.url.is_(None),
+                ~models.RevisitProblem.url.startswith("https://codeforces.com/group/"),
+            ),
+        )
+    if exclude_id is not None:
+        q = q.filter(models.RevisitProblem.id != exclude_id)
+    return q.first()
 
 
 def revisit_view(row: models.RevisitProblem, today: str) -> dict:
@@ -362,33 +422,33 @@ def revisit_view(row: models.RevisitProblem, today: str) -> dict:
 
 @app.post("/api/revisit")
 def add_revisit(body: schemas.RevisitCreate, db: Session = Depends(get_db)):
+    norm_handle = normalize_revisit_handle(body.handle)
     parsed = parse_problem_url(body.url)
     if not parsed:
         raise HTTPException(status_code=400, detail="That doesn't look like a Codeforces problem link "
                             "(e.g. https://codeforces.com/problemset/problem/1800/C).")
-    cid, idx = parsed
+    cid, idx, canon_url = parsed
     pid = f"{cid}{idx}"
     today = day_str(int(time.time()), body.tz)
 
-    existing = db.query(models.RevisitProblem).filter(
-        models.RevisitProblem.handle == body.handle, models.RevisitProblem.problem_id == pid,
-        models.RevisitProblem.done == False).first()  # noqa: E712
+    existing = _find_active_revisit(db, norm_handle, pid, canon_url)
     if existing:
         raise HTTPException(status_code=409, detail=f"{pid} is already in your revisit list (added {existing.added_date}).")
 
     name = rating = tags = None
-    try:  # best-effort enrichment; the link alone is enough
-        for p in cf_client.get_problemset().get("problems", []):
-            if p.get("contestId") == cid and p.get("index") == idx:
-                name, rating, tags = p.get("name"), p.get("rating"), ",".join(p.get("tags", []))
-                break
-    except cf_client.CFError:
-        pass
+    if not _is_group_url(canon_url) and cid < GYM_MIN_ID:
+        try:  # best-effort enrichment; the link alone is enough
+            for p in cf_client.get_problemset().get("problems", []):
+                if p.get("contestId") == cid and (p.get("index") or "").upper() == idx:
+                    name, rating, tags = p.get("name"), p.get("rating"), ",".join(p.get("tags", []))
+                    break
+        except cf_client.CFError:
+            pass
 
+    note = (body.note or "").strip() or None
     row = models.RevisitProblem(
-        handle=body.handle, problem_id=pid, contest_id=cid, problem_index=idx, name=name, rating=rating, tags=tags,
-        url=f"https://codeforces.com/{'gym' if cid >= GYM_MIN_ID else 'problemset/problem'}/{cid}/{'problem/' if cid >= GYM_MIN_ID else ''}{idx}",
-        note=(body.note or None), added_date=today, done=False)
+        handle=norm_handle, problem_id=pid, contest_id=cid, problem_index=idx, name=name, rating=rating, tags=tags,
+        url=canon_url, note=note, added_date=today, done=False)
     db.add(row)
     db.commit()
     db.refresh(row)
@@ -397,16 +457,18 @@ def add_revisit(body: schemas.RevisitCreate, db: Session = Depends(get_db)):
 
 @app.get("/api/revisit")
 def list_revisit(handle: str, tz: int = Query(0, ge=-840, le=840), db: Session = Depends(get_db)):
+    norm_handle = normalize_revisit_handle(handle)
     today = day_str(int(time.time()), tz)
-    rows = db.query(models.RevisitProblem).filter(models.RevisitProblem.handle == handle) \
-             .order_by(models.RevisitProblem.added_date.asc(), models.RevisitProblem.id.asc()).all()
+    rows = db.query(models.RevisitProblem).filter(
+        func.lower(models.RevisitProblem.handle) == norm_handle
+    ).order_by(models.RevisitProblem.added_date.asc(), models.RevisitProblem.id.asc()).all()
     groups = {"due": [], "upcoming": [], "missed": [], "done": []}
     for r in rows:
         v = revisit_view(r, today)
         groups[v["state"]].append(v)
-    groups["due"].sort(key=lambda v: v["days_left"])           # most urgent first
+    groups["due"].sort(key=lambda v: (v["days_left"], v["added_date"], v["id"]))  # most urgent first
     groups["missed"].reverse()
-    groups["done"].sort(key=lambda v: v["done_date"] or "", reverse=True)
+    groups["done"].sort(key=lambda v: (v["done_date"] or "", v["id"]), reverse=True)
     groups["done"] = groups["done"][:20]
     groups["counts"] = {k: len(groups[k]) for k in ("due", "upcoming", "missed", "done")}
     groups["window"] = {"from": REVISIT_FROM_DAYS, "until": REVISIT_UNTIL_DAYS}
@@ -414,8 +476,11 @@ def list_revisit(handle: str, tz: int = Query(0, ge=-840, le=840), db: Session =
 
 
 def _own_revisit(db: Session, rid: int, handle: str) -> models.RevisitProblem:
-    row = db.query(models.RevisitProblem).filter(models.RevisitProblem.id == rid,
-                                                 models.RevisitProblem.handle == handle).first()
+    norm_handle = normalize_revisit_handle(handle)
+    row = db.query(models.RevisitProblem).filter(
+        models.RevisitProblem.id == rid,
+        func.lower(models.RevisitProblem.handle) == norm_handle,
+    ).first()
     if not row:
         raise HTTPException(status_code=404, detail="Not found")
     return row
@@ -424,16 +489,22 @@ def _own_revisit(db: Session, rid: int, handle: str) -> models.RevisitProblem:
 @app.post("/api/revisit/{rid}/done")
 def finish_revisit(rid: int, handle: str, tz: int = Query(0, ge=-840, le=840), db: Session = Depends(get_db)):
     row = _own_revisit(db, rid, handle)
-    row.done = True
-    row.done_date = day_str(int(time.time()), tz)
-    db.commit()
+    if not row.done or not row.done_date:
+        row.done = True
+        row.done_date = day_str(int(time.time()), tz)
+        db.commit()
     return revisit_view(row, row.done_date)
 
 
 @app.post("/api/revisit/{rid}/reopen")
 def reopen_revisit(rid: int, handle: str, tz: int = Query(0, ge=-840, le=840), db: Session = Depends(get_db)):
     """Restart the 5-7 day window from today (use for a missed or re-failed problem)."""
-    row = _own_revisit(db, rid, handle)
+    norm_handle = normalize_revisit_handle(handle)
+    row = _own_revisit(db, rid, norm_handle)
+    if row.done:
+        existing = _find_active_revisit(db, norm_handle, row.problem_id, row.url, exclude_id=row.id)
+        if existing:
+            raise HTTPException(status_code=409, detail=f"{row.problem_id} is already in your active revisit list (added {existing.added_date}).")
     row.done, row.done_date = False, None
     row.added_date = day_str(int(time.time()), tz)
     db.commit()
