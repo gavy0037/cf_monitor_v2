@@ -764,7 +764,7 @@ function resetRevisitUI() {
     if (form) {
         form.reset();
         const btn = form.querySelector('button[type="submit"]');
-        if (btn) btn.disabled = false;
+        if (btn) { btn.disabled = false; btn.innerText = "Add"; }
     }
 }
 
@@ -794,7 +794,7 @@ function initRevisit() {
         const btn = form.querySelector('button[type="submit"]');
         const url = document.getElementById("revisit-url").value.trim();
         const note = document.getElementById("revisit-note").value.trim();
-        if (btn) btn.disabled = true;
+        if (btn) { btn.disabled = true; btn.innerText = "Adding..."; }
         fetch(`${API_BASE_URL}/api/revisit`, {
             method: "POST", headers: {"Content-Type": "application/json"},
             body: JSON.stringify({handle, url, note: note || null, tz: TZ})
@@ -814,7 +814,10 @@ function initRevisit() {
             if (epoch === _sessionEpoch && handle === document_handle) toast(err.message, "err");
         })
         .finally(() => {
-            if (epoch === _sessionEpoch && handle === document_handle && btn) btn.disabled = false;
+            if (epoch === _sessionEpoch && handle === document_handle && btn) {
+                btn.disabled = false;
+                btn.innerText = "Add";
+            }
         });
     });
     document.getElementById("due-banner-go").addEventListener("click", () =>
@@ -886,40 +889,72 @@ function loadRevisit() {
         });
 }
 
+function rvRatingClass(r) {
+    if (r >= 2400) return "r-gm";
+    if (r >= 2100) return "r-master";
+    if (r >= 1900) return "r-cm";
+    if (r >= 1600) return "r-expert";
+    if (r >= 1400) return "r-spec";
+    if (r >= 1200) return "r-pupil";
+    return "r-newbie";
+}
+
 function revisitCard(p, windowFrom = 5) {
     const when = p.state === "due" ? (p.days_left === 0 ? "due today (last day)" : `${p.days_left} day${p.days_left > 1 ? "s" : ""} left`)
         : p.state === "upcoming" ? `due ${p.due_from}`
-        : p.state === "missed" ? `missed (was due until ${p.due_until})`
+        : p.state === "missed" ? `missed (ended ${p.due_until})`
         : `solved ${p.done_date}`;
-    const meta = [p.problem_id, p.rating ? `rated ${p.rating}` : "", p.tags.slice(0, 3).join(", ")].filter(Boolean).join(" · ");
+    const isGroup = typeof p.url === "string" && p.url.startsWith("https://codeforces.com/group/");
+    const isGym = !isGroup && p.contest_id >= 100000;
+    const srcBadge = isGroup ? '<span class="rv-src group">Group</span>'
+        : isGym ? '<span class="rv-src gym">Gym</span>' : "";
+    const ratingBadge = p.rating ? `<span class="rv-rating ${rvRatingClass(p.rating)}">${esc(p.rating)}</span>` : "";
+    const tagsHtml = (p.tags || []).slice(0, 3).map(t => `<span class="rv-tag">${esc(t)}</span>`).join("");
+    const ageClamped = Math.max(0, Math.min(windowFrom, p.age_days));
     const pct = Math.max(0, Math.min(100, Math.round(100 * p.age_days / Math.max(1, windowFrom))));
+    const labelName = esc(p.problem_id || p.name);
     const btns = p.state === "done"
-        ? `<button class="btn-sm" data-act="reopen" data-id="${p.id}">Reopen</button>`
+        ? `<button type="button" class="btn-sm" data-act="reopen" data-id="${p.id}" aria-label="Reopen ${labelName}">Reopen</button>`
         : `${p.state === "due" ? `<a class="btn-sm go" href="${esc(p.url)}" target="_blank" rel="noopener">Solve</a>` : ""}
-           ${p.state === "missed" ? `<button class="btn-sm" data-act="reopen" data-id="${p.id}" title="Restart the 5-7 day window from today">Re-queue</button>` : ""}
-           <button class="btn-sm" data-act="done" data-id="${p.id}">Mark solved</button>`;
+           ${p.state === "missed" ? `<button type="button" class="btn-sm" data-act="reopen" data-id="${p.id}" title="Restart the 5-7 day window from today" aria-label="Re-queue ${labelName}">Re-queue</button>` : ""}
+           <button type="button" class="btn-sm" data-act="done" data-id="${p.id}" aria-label="Mark ${labelName} solved">Mark solved</button>`;
     return `<div class="rv-card ${p.state}">
         <div class="rv-main">
-            <a class="rv-title" href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.name)}</a>
-            <div class="rv-meta">${esc(meta)} · added ${esc(p.added_date)}</div>
+            <div class="rv-title-row">
+                <a class="rv-title" href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.name)}</a>
+                ${srcBadge}${ratingBadge}
+            </div>
+            <div class="rv-meta">
+                <span>${esc(p.problem_id)} · added ${esc(p.added_date)}</span>
+                ${tagsHtml}
+            </div>
             ${p.note ? `<div class="rv-note">${esc(p.note)}</div>` : ""}
-            ${p.state === "upcoming" ? `<div class="rv-progress" title="Days until due"><i style="width:${pct}%"></i></div>` : ""}
+            ${p.state === "upcoming" ? `<div class="rv-progress-row"><div class="rv-progress" role="progressbar" aria-valuenow="${ageClamped}" aria-valuemin="0" aria-valuemax="${windowFrom}" aria-label="Days until due"><i style="width:${pct}%"></i></div><span class="rv-progress-lbl">day ${ageClamped}/${windowFrom}</span></div>` : ""}
         </div>
         <span class="rv-when">${esc(when)}</span>
-        <div class="rv-actions">${btns}<button class="btn-sm danger" data-act="delete" data-id="${p.id}" aria-label="Remove">Remove</button></div>
+        <div class="rv-actions">${btns}<button type="button" class="btn-sm danger" data-act="delete" data-id="${p.id}" aria-label="Remove ${labelName}">Remove</button></div>
     </div>`;
 }
 
 function renderRevisit(d) {
     const body = document.getElementById("revisit-body");
     const windowFrom = (d.window && d.window.from) || 5;
-    const block = (title, hint, list, emptyMsg) => `<div class="rv-section"><div class="rv-head"><h3>${title}</h3><span>${hint}</span></div>${
+    const windowUntil = (d.window && d.window.until) || 7;
+    const c = d.counts || {due: 0, upcoming: 0, missed: 0, done: 0};
+    const statsHtml = `<div class="rv-stats">
+        <div class="rv-stat due"><span class="lbl">Due now</span><span class="num">${c.due}</span></div>
+        <div class="rv-stat upcoming"><span class="lbl">Upcoming</span><span class="num">${c.upcoming}</span></div>
+        <div class="rv-stat missed"><span class="lbl">Missed</span><span class="num">${c.missed}</span></div>
+        <div class="rv-stat done"><span class="lbl">Solved again</span><span class="num">${c.done}</span></div>
+    </div>`;
+    const block = (title, count, hint, list, emptyMsg) => `<div class="rv-section"><div class="rv-head"><h3>${title}</h3><span class="rv-count">${count}</span><span class="rv-hint">${hint}</span></div>${
         list.length ? list.map(p => revisitCard(p, windowFrom)).join("") : `<div class="empty-state">${emptyMsg}</div>`}</div>`;
-    let html = block("Due now", `${d.counts.due} · days ${d.window.from}-${d.window.until} after adding`, d.due,
-        "<strong>Nothing due</strong>Problems appear here 5 days after you add them.");
-    html += block("Upcoming", `${d.counts.upcoming} queued`, d.upcoming, "<strong>Queue is empty</strong>Paste a problem link above to add one.");
-    if (d.missed.length) html += block("Missed", "past day 7. Re-queue to restart the window", d.missed, "");
-    if (d.done.length) html += block("Solved again", `latest ${d.done.length}`, d.done, "");
+    let html = statsHtml;
+    html += block("Due now", c.due, `days ${windowFrom}-${windowUntil} after adding`, d.due,
+        `<strong>Nothing due</strong>Problems appear here ${windowFrom} days after you add them.`);
+    html += block("Upcoming", c.upcoming, "queued", d.upcoming, "<strong>Queue is empty</strong>Paste a problem link above to add one.");
+    if (d.missed.length) html += block("Missed", c.missed, `past day ${windowUntil} · re-queue to restart`, d.missed, "");
+    if (d.done.length) html += block("Solved again", c.done, `latest ${d.done.length}`, d.done, "");
     body.innerHTML = html;
     body.querySelectorAll("[data-act]").forEach(b => b.addEventListener("click", () => revisitAction(b.dataset.id, b.dataset.act, b)));
 }

@@ -92,6 +92,7 @@ def _mock(method: str, params: dict):
 def call(method: str, **params):
     """Call a Codeforces API method and return its `result` (cached)."""
     params = {k: v for k, v in params.items() if v is not None}
+    params.setdefault("lang", "en")
     key = (method, tuple(sorted(params.items())))
     ttl = TTL.get(method, 60)
     with _cache_lock:
@@ -119,7 +120,13 @@ def _fetch(method: str, params: dict):
     for attempt in range(MAX_RETRIES):
         _throttle()
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "cf-monitor/1.0"})
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "cf-monitor/1.0",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
             with urllib.request.urlopen(req, timeout=20) as resp:
                 body = json.loads(resp.read().decode())
         except urllib.error.HTTPError as e:

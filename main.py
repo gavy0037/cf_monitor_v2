@@ -323,6 +323,7 @@ def get_insights(handle: str, tz: int = Query(0, ge=-840, le=840), db: Session =
 
 REVISIT_FROM_DAYS = 5   # a problem becomes due this many days after it was added...
 REVISIT_UNTIL_DAYS = 7  # ...and stays due until this many days after
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
 
 _GROUP_PROBLEM_URL_RE = re.compile(
     r"^(?:https?://)?(?:(?:www|m\d*)\.)?codeforces\.com/"
@@ -455,6 +456,43 @@ def add_revisit(body: schemas.RevisitCreate, db: Session = Depends(get_db)):
     return revisit_view(row, today)
 
 
+def _repair_non_english_revisits(db: Session, rows: list):
+    """Refresh stored official revisit rows whose title was previously saved in Cyrillic."""
+    stale = [
+        r for r in rows
+        if r.name and _CYRILLIC_RE.search(r.name)
+        and not _is_group_url(r.url) and (r.contest_id or 0) < GYM_MIN_ID
+    ]
+    if not stale:
+        return
+    try:
+        problems = cf_client.get_problemset().get("problems", [])
+    except cf_client.CFError:
+        return
+    by_key = {
+        (p.get("contestId"), (p.get("index") or "").upper()): p
+        for p in problems
+    }
+    changed = False
+    for r in stale:
+        p = by_key.get((r.contest_id, (r.problem_index or "").upper()))
+        if not p:
+            continue
+        eng_name = p.get("name")
+        if eng_name and not _CYRILLIC_RE.search(eng_name):
+            r.name = eng_name
+            if r.rating is None and p.get("rating") is not None:
+                r.rating = p.get("rating")
+            if not r.tags and p.get("tags"):
+                r.tags = ",".join(p.get("tags", []))
+            changed = True
+    if changed:
+        try:
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+
+
 @app.get("/api/revisit")
 def list_revisit(handle: str, tz: int = Query(0, ge=-840, le=840), db: Session = Depends(get_db)):
     norm_handle = normalize_revisit_handle(handle)
@@ -462,6 +500,7 @@ def list_revisit(handle: str, tz: int = Query(0, ge=-840, le=840), db: Session =
     rows = db.query(models.RevisitProblem).filter(
         func.lower(models.RevisitProblem.handle) == norm_handle
     ).order_by(models.RevisitProblem.added_date.asc(), models.RevisitProblem.id.asc()).all()
+    _repair_non_english_revisits(db, rows)
     groups = {"due": [], "upcoming": [], "missed": [], "done": []}
     for r in rows:
         v = revisit_view(r, today)
